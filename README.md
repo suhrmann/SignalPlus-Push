@@ -191,5 +191,18 @@ cargo test
 
 CI (`.github/workflows/ci.yml`) runs these checks and a Docker build on every push and pull request.
 
+### Releasing
+
+Set `version` in `Cargo.toml`, commit, then push a matching tag:
+
+```sh
+git tag -a v0.3.0 -m v0.3.0 && git push origin v0.3.0
+```
+
+`.github/workflows/release.yml` checks the tag against `Cargo.toml`, runs the tests, pushes a
+multi-arch image (amd64, arm64) to `ghcr.io/suhrmann/signalplus-push` with the tags `0.3.0`, `0.3` and
+`latest`, and creates a GitHub release with generated notes. Tags with a suffix (`v0.3.0-rc.1`)
+become pre-releases.
+
 MollySocket is AGPL-3.0. It runs unmodified in its own container, and this gateway only talks to
 it over HTTP.
