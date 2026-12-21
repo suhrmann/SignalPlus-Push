@@ -1,0 +1,74 @@
+# Signal+ push stack for a server where Traefik already owns ports 80 and 443 (instead of
+# compose.yaml, which brings its own Caddy). MollySocket holds the Signal connection,
+# signalplus-push turns its UnifiedPush posts into APNs pushes, Traefik terminates TLS for the app API.
+#
+#   cp .env.example .env                                         # set PUSH_DOMAIN
+#   cp config/signalplus-push.toml.example config/signalplus-push.toml   # fill in
+#   cp ~/Downloads/AuthKey_XXXXXXXXXX.p8 config/
+#   sudo chown -R 65532:65532 config && sudo chmod 600 config/*  # the gateway runs as uid 65532
+#   docker compose -f compose.traefik.yaml up -d
+#
+# Adjust the three Traefik names below (network, entrypoint, certresolver) to your Traefik setup.
+# Traefik gets only /v1/* and /health for PUSH_DOMAIN. MollySocket and the gateway's push endpoints
+# stay on internal networks.
+
+name: signalplus-push
+
+services:
+  signalplus-push:
+    # Released image (amd64, arm64). Pinned to a minor version: `docker compose pull` brings patch
+    # releases; raise the tag by hand for a new minor or major version.
+    image: ghcr.io/suhrmann/signalplus-push:0.2
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/signalplus-push", "health"]
+      interval: 1m
+      timeout: 5s
+    environment:
+      RUST_LOG: ${GATEWAY_LOG:-signalplus_push=info}
+    volumes:
+      - ./config:/config:ro
+      - gateway-data:/data
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik
+      traefik.http.routers.signalplus-push.rule: Host(`${PUSH_DOMAIN:?set PUSH_DOMAIN in .env}`) && (PathPrefix(`/v1/`) || Path(`/health`))
+      traefik.http.routers.signalplus-push.entrypoints: websecure
+      traefik.http.routers.signalplus-push.tls.certresolver: letsencrypt
+      traefik.http.services.signalplus-push.loadbalancer.server.port: "8030"
+    # traefik: reachable by Traefik (port 8030, the app API).
+    # molly: MollySocket registers connections and posts pushes (port 8031).
+    # egress: APNs.
+    networks: [traefik, molly, egress]
+    depends_on: [mollysocket]
+
+  mollysocket:
+    image: ghcr.io/mollyim/mollysocket:1
+    restart: unless-stopped
+    command: server
+    working_dir: /data
+    environment:
+      MOLLY_HOST: 0.0.0.0
+      MOLLY_PORT: 8020
+      MOLLY_DB: /data/mollysocket.db
+      # Push only to the gateway, nowhere else. No spaces inside the array.
+      MOLLY_ALLOWED_ENDPOINTS: '["http://signalplus-push:8031"]'
+      # Your account's ACI(s), e.g. ["6f8e3b0a-…"]; "*" allows any account the gateway lets through.
+      MOLLY_ALLOWED_UUIDS: ${MOLLY_ALLOWED_UUIDS:-["*"]}
+      RUST_LOG: ${MOLLY_LOG:-info}
+    volumes:
+      - mollysocket-data:/data
+    # molly: talks to the gateway. egress: Signal's chat server.
+    networks: [molly, egress]
+
+networks:
+  traefik:
+    name: traefik   # the existing Docker network Traefik reaches containers on
+    external: true
+  molly:
+    internal: true
+  egress: {}
+
+volumes:
+  gateway-data:
+  mollysocket-data:

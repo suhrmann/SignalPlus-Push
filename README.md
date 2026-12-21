@@ -79,8 +79,13 @@ MollySocket and the gateway's push port are on internal networks. MollySocket is
 pushing only to the gateway (`MOLLY_ALLOWED_ENDPOINTS`). Data lives in named volumes
 (`gateway-data`, `mollysocket-data`, `caddy-data`).
 
-If the server already runs a reverse proxy, delete the `caddy` service. Then publish the app API
-locally (`ports: ["127.0.0.1:8030:8030"]` on `signalplus-push`) and proxy your domain to it.
+**Behind an existing Traefik:** use `compose.traefik.yaml` instead of `compose.yaml`. It is the
+same stack without Caddy: Traefik routes `/v1/*` and `/health` for `PUSH_DOMAIN` to the gateway.
+Adjust the Traefik network, entrypoint and certresolver names in it, then run every command with
+`-f compose.traefik.yaml` (e.g. `docker compose -f compose.traefik.yaml up -d`).
+
+Behind another reverse proxy, delete the `caddy` service, publish the app API locally
+(`ports: ["127.0.0.1:8030:8030"]` on `signalplus-push`) and proxy your domain to it.
 
 **APNs key:** developer.apple.com → Certificates, IDs & Profiles → Keys, with "Apple Push
 Notifications service" enabled. One key works for all of the team's apps and both environments.
