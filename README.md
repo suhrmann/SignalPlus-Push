@@ -57,17 +57,10 @@ elsewhere; the gateway logs it.
 Requirements: a server with Docker Compose, a domain pointing to it, and ports 80 and 443 open.
 Caddy gets the TLS certificate from Let's Encrypt. The gateway image comes from GHCR (see
 [Releasing](#releasing)); to run your own build instead, tag it with the same name first:
-`docker build -t ghcr.io/suhrmann/signalplus-push:0.2 ..` (from `deploy/`).
+`docker build -t ghcr.io/suhrmann/signalplus-push:0.2 .` (in a clone of this repo).
 
-```sh
-git clone <this repo> signalplus-push && cd signalplus-push/deploy
-cp .env.example .env                                              # PUSH_DOMAIN, your ACI
-cp config/signalplus-push.toml.example config/signalplus-push.toml  # APNs key, topic, token
-cp /path/to/AuthKey_XXXXXXXXXX.p8 config/
-sudo chown -R 65532:65532 config && sudo chmod 600 config/*       # the gateway runs as uid 65532
-docker compose up -d
-curl https://<PUSH_DOMAIN>/v1/info
-```
+Setup on the server: [deploy/README.md](deploy/README.md). It downloads only the Compose file and
+config templates, without cloning the repo.
 
 | Service | Image | Reachable from |
 |---|---|---|
@@ -79,10 +72,10 @@ MollySocket and the gateway's push port are on internal networks. MollySocket is
 pushing only to the gateway (`MOLLY_ALLOWED_ENDPOINTS`). Data lives in named volumes
 (`gateway-data`, `mollysocket-data`, `caddy-data`).
 
-**Behind an existing Traefik:** use `compose.traefik.yaml` instead of `compose.yaml`. It is the
-same stack without Caddy: Traefik routes `/v1/*` and `/health` for `PUSH_DOMAIN` to the gateway.
-Adjust the Traefik network, entrypoint and certresolver names in it, then run every command with
-`-f compose.traefik.yaml` (e.g. `docker compose -f compose.traefik.yaml up -d`).
+**Behind an existing Traefik:** `compose.traefik.yaml` is the same stack without Caddy: Traefik
+routes `/v1/*` and `/health` for `PUSH_DOMAIN` to the gateway. On the server it is saved as
+`compose.yaml` (see [deploy/README.md](deploy/README.md#traefik-stack)); adjust the Traefik network,
+entrypoint and certresolver names in it.
 
 Behind another reverse proxy, delete the `caddy` service, publish the app API locally
 (`ports: ["127.0.0.1:8030:8030"]` on `signalplus-push`) and proxy your domain to it.
@@ -211,7 +204,8 @@ multi-arch image (amd64, arm64) to `ghcr.io/suhrmann/signalplus-push` with the t
 `latest`, and creates a GitHub release with generated notes. Tags with a suffix (`v0.3.0-rc.1`)
 become pre-releases.
 
-For a new minor or major version, also raise the image tag in `deploy/compose.yaml`.
+For a new minor or major version, also raise the image tag in `deploy/compose.yaml` and
+`deploy/compose.traefik.yaml`.
 
 MollySocket is AGPL-3.0. It runs unmodified in its own container, and this gateway only talks to
 it over HTTP.
