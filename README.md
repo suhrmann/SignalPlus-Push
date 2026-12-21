@@ -55,7 +55,9 @@ elsewhere; the gateway logs it.
 ## Deploying (Docker Compose)
 
 Requirements: a server with Docker Compose, a domain pointing to it, and ports 80 and 443 open.
-Caddy gets the TLS certificate from Let's Encrypt.
+Caddy gets the TLS certificate from Let's Encrypt. The gateway image comes from GHCR (see
+[Releasing](#releasing)); to run your own build instead, tag it with the same name first:
+`docker build -t ghcr.io/suhrmann/signalplus-push:0.2 ..` (from `deploy/`).
 
 ```sh
 git clone <this repo> signalplus-push && cd signalplus-push/deploy
@@ -63,14 +65,14 @@ cp .env.example .env                                              # PUSH_DOMAIN,
 cp config/signalplus-push.toml.example config/signalplus-push.toml  # APNs key, topic, token
 cp /path/to/AuthKey_XXXXXXXXXX.p8 config/
 sudo chown -R 65532:65532 config && sudo chmod 600 config/*       # the gateway runs as uid 65532
-docker compose up -d --build
+docker compose up -d
 curl https://<PUSH_DOMAIN>/v1/info
 ```
 
 | Service | Image | Reachable from |
 |---|---|---|
 | `caddy` | `caddy:2` | internet, ports 80/443; forwards only `/v1/*` and `/health` |
-| `signalplus-push` | built from `Dockerfile` (distroless, non-root) | Caddy (8030), MollySocket (8031) |
+| `signalplus-push` | `ghcr.io/suhrmann/signalplus-push:0.2` (distroless, non-root) | Caddy (8030), MollySocket (8031) |
 | `mollysocket` | `ghcr.io/mollyim/mollysocket:1`, unmodified | the gateway only |
 
 MollySocket and the gateway's push port are on internal networks. MollySocket is restricted to
@@ -93,7 +95,7 @@ docker compose exec signalplus-push signalplus-push test-push <aci>
 docker compose exec signalplus-push signalplus-push remove <aci>
 docker compose exec mollysocket mollysocket connection list
 docker compose exec mollysocket mollysocket connection remove <aci>
-docker compose pull && docker compose up -d --build                 # update
+docker compose pull && docker compose up -d                         # update
 ```
 
 ## Security
@@ -203,6 +205,8 @@ git tag -a v0.3.0 -m v0.3.0 && git push origin v0.3.0
 multi-arch image (amd64, arm64) to `ghcr.io/suhrmann/signalplus-push` with the tags `0.3.0`, `0.3` and
 `latest`, and creates a GitHub release with generated notes. Tags with a suffix (`v0.3.0-rc.1`)
 become pre-releases.
+
+For a new minor or major version, also raise the image tag in `deploy/compose.yaml`.
 
 MollySocket is AGPL-3.0. It runs unmodified in its own container, and this gateway only talks to
 it over HTTP.

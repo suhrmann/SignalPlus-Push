@@ -5,7 +5,7 @@
 #   cp config/signalplus-push.toml.example config/signalplus-push.toml   # fill in
 #   cp ~/Downloads/AuthKey_XXXXXXXXXX.p8 config/
 #   sudo chown -R 65532:65532 config && sudo chmod 600 config/*  # the gateway runs as uid 65532
-#   docker compose up -d --build
+#   docker compose up -d
 #
 # Only Caddy publishes ports. MollySocket and the gateway's push endpoints stay on internal networks.
 
@@ -29,8 +29,9 @@ services:
     depends_on: [signalplus-push]
 
   signalplus-push:
-    build: ..
-    image: signalplus-push:local
+    # Released image (amd64, arm64). Pinned to a minor version: `docker compose pull` brings patch
+    # releases; raise the tag by hand for a new minor or major version.
+    image: ghcr.io/suhrmann/signalplus-push:0.2
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/usr/local/bin/signalplus-push", "health"]
