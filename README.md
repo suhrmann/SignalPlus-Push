@@ -1,5 +1,7 @@
 # Signal+ push gateway (`signalplus-push`)
 
+[![CI](https://github.com/suhrmann/SignalPlus-Push/actions/workflows/ci.yml/badge.svg)](https://github.com/suhrmann/SignalPlus-Push/actions/workflows/ci.yml)
+
 Push for **Signal+**, a third-party iOS build of Signal. Together with an unmodified
 [MollySocket](https://github.com/mollyim/mollysocket), it wakes the app through APNs as soon as a
 message arrives, without reading anything.
@@ -182,9 +184,12 @@ with `-c` or `SIGNALPLUS_PUSH_CONFIG`, and set log levels with `RUST_LOG`
 ## Development
 
 ```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test
-cargo clippy --all-targets
 ```
+
+CI (`.github/workflows/ci.yml`) runs these checks and a Docker build on every push and pull request.
 
 MollySocket is AGPL-3.0. It runs unmodified in its own container, and this gateway only talks to
 it over HTTP.
