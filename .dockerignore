@@ -1,0 +1,6 @@
+/target
+/deploy
+/.git
+*.p8
+*.sqlite*
+/signalplus-push.toml

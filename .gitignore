@@ -1,0 +1,13 @@
+/target
+# Local configuration and secrets: never commit these.
+/signalplus-push.toml
+*.p8
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+/deploy/.env
+/deploy/config/*
+!/deploy/config/*.example
+
+# macOS
+.DS_Store

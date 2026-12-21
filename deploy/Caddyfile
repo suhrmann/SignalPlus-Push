@@ -1,0 +1,11 @@
+# Public entry point: only the gateway's app API. Caddy gets a Let's Encrypt certificate for
+# PUSH_DOMAIN automatically (ports 80 and 443 must be reachable, DNS must point here).
+{$PUSH_DOMAIN} {
+	@gateway path /v1/* /health
+	handle @gateway {
+		reverse_proxy signalplus-push:8030
+	}
+	handle {
+		respond 404
+	}
+}

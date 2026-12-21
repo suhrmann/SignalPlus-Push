@@ -1,0 +1,20 @@
+# For running outside Docker (deploy/ has the container setup). Copy to signalplus-push.toml
+# (gitignored) and fill in.
+
+listen = "127.0.0.1:8030"               # app API: put a TLS reverse proxy in front of it
+push_listen = "127.0.0.1:8031"          # UnifiedPush endpoints: MollySocket only
+endpoint_base = "http://127.0.0.1:8031" # add to MollySocket's allowed_endpoints
+db = "signalplus-push.sqlite"
+
+[mollysocket]
+url = "http://127.0.0.1:8020"
+
+[apns]
+key_file = "AuthKey_XXXXXXXXXX.p8"
+key_id = "XXXXXXXXXX"
+team_id = "XXXXXXXXXX"
+topic = "your.bundle.prefix.signal"
+
+[registration]
+token = ""                              # `openssl rand -hex 32`
+allowed_accounts = ["*"]

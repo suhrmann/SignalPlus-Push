@@ -1,0 +1,190 @@
+# Signal+ push gateway (`signalplus-push`)
+
+Push for **Signal+**, a third-party iOS build of Signal. Together with an unmodified
+[MollySocket](https://github.com/mollyim/mollysocket), it wakes the app through APNs as soon as a
+message arrives, without reading anything.
+
+## Why
+
+Signal's server sends APNs pushes only to Signal's own app (its bundle ID and APNs key). A build
+with a different bundle ID never gets woken up. It only sees new messages when it is opened or
+iOS happens to run it in the background.
+
+Molly, the Android fork, has the same problem without Google push. MollySocket solves it there:
+it holds a websocket to Signal as an extra linked device and posts to a UnifiedPush endpoint
+whenever an urgent message arrives. This service is that endpoint for iOS. It turns each post
+into an APNs push.
+
+## How it works
+
+```
+ sender ──► Signal ──► queue of device 1 (iPhone) ────────────────────► app / NSE fetch & decrypt
+                  └──► queue of device N (push device) ──► MollySocket
+                                                             │ POST /up/<id> {"urgent":true}
+                                                             ▼
+                                   APNs ◄── Signal+ gateway: content-free push (mutable-content)
+                                     │
+                                     ▼
+                      iPhone: Notification Service Extension wakes,
+                      fetches its own queue from Signal, shows the notification
+```
+
+1. **A push device.** The app links an extra device to its own account. Senders encrypt every
+   message for every device, so this device's queue gets a copy of each one. The copy is
+   encrypted for keys nobody on the server has.
+2. **Registration.** The app calls `PUT /v1/registration` on this gateway with the push device's
+   credentials and its APNs token. The gateway assigns the account a random endpoint
+   `http://signalplus-push:8031/up/<id>`. It passes the credentials and that endpoint on to
+   MollySocket, and keeps only the APNs token and a hash of the password.
+3. **MollySocket** connects to Signal with those credentials. It acknowledges every message on
+   the push device's queue and posts `{"urgent":true}` to the endpoint for each urgent message,
+   at most once per second.
+4. **The gateway** sends the payload Signal's own server sends:
+   `{"aps":{"alert":{"loc-key":"APN_Message"},"mutable-content":1,"sound":"default"}}`.
+   iOS starts the app's Notification Service Extension (`SignalNSE`). It fetches and decrypts
+   everything queued for the phone and replaces the alert with the real notification. If the
+   extension cannot run, iOS shows the localized "You may have new messages". Undelivered pushes
+   collapse into one (`apns-collapse-id`).
+
+MollySocket also posts `{"test":true}` when it accepts a registration; the gateway records it
+without pushing. It posts `{"code":4409}` when Signal reports the push device connected
+elsewhere; the gateway logs it.
+
+## Deploying (Docker Compose)
+
+Requirements: a server with Docker Compose, a domain pointing to it, and ports 80 and 443 open.
+Caddy gets the TLS certificate from Let's Encrypt.
+
+```sh
+git clone <this repo> signalplus-push && cd signalplus-push/deploy
+cp .env.example .env                                              # PUSH_DOMAIN, your ACI
+cp config/signalplus-push.toml.example config/signalplus-push.toml  # APNs key, topic, token
+cp /path/to/AuthKey_XXXXXXXXXX.p8 config/
+sudo chown -R 65532:65532 config && sudo chmod 600 config/*       # the gateway runs as uid 65532
+docker compose up -d --build
+curl https://<PUSH_DOMAIN>/v1/info
+```
+
+| Service | Image | Reachable from |
+|---|---|---|
+| `caddy` | `caddy:2` | internet, ports 80/443; forwards only `/v1/*` and `/health` |
+| `signalplus-push` | built from `Dockerfile` (distroless, non-root) | Caddy (8030), MollySocket (8031) |
+| `mollysocket` | `ghcr.io/mollyim/mollysocket:1`, unmodified | the gateway only |
+
+MollySocket and the gateway's push port are on internal networks. MollySocket is restricted to
+pushing only to the gateway (`MOLLY_ALLOWED_ENDPOINTS`). Data lives in named volumes
+(`gateway-data`, `mollysocket-data`, `caddy-data`).
+
+If the server already runs a reverse proxy, delete the `caddy` service. Then publish the app API
+locally (`ports: ["127.0.0.1:8030:8030"]` on `signalplus-push`) and proxy your domain to it.
+
+**APNs key:** developer.apple.com → Certificates, IDs & Profiles → Keys, with "Apple Push
+Notifications service" enabled. One key works for all of the team's apps and both environments.
+`topic` is the app's bundle identifier.
+
+**Operations:**
+
+```sh
+docker compose logs -f signalplus-push mollysocket
+docker compose exec signalplus-push signalplus-push list
+docker compose exec signalplus-push signalplus-push test-push <aci>
+docker compose exec signalplus-push signalplus-push remove <aci>
+docker compose exec mollysocket mollysocket connection list
+docker compose exec mollysocket mollysocket connection remove <aci>
+docker compose pull && docker compose up -d --build                 # update
+```
+
+## Security
+
+- **Nobody on the server can read messages.** Neither service has the account's identity or
+  session keys.
+- **MollySocket stores the push device's password in plain text** (in `mollysocket-data`). A
+  linked device's credentials carry account-level rights, for example to change settings or
+  unlink devices. Whoever runs or breaks into the server could use them. Run it on a server you
+  control.
+- **The gateway stores no password**, only a SHA-256 hash to authenticate the app's later
+  requests, plus the APNs token.
+- **Registration needs `registration.token`** (sent as `X-Registration-Token`). MollySocket does
+  not check credentials when it accepts them, so without this token anyone could make the server
+  open connections. Also set `MOLLY_ALLOWED_UUIDS` and `registration.allowed_accounts` to your
+  ACI.
+- **The primary device's credentials (device 1) are refused.**
+
+## HTTP API (for the app)
+
+Every call authenticates with the push device's credentials as HTTP Basic auth:
+`<aci>.<deviceId>:<password>`. `PUT` also needs `X-Registration-Token`.
+
+| Method and path | Purpose |
+|---|---|
+| `PUT /v1/registration` | Create or update. Body: `{"apns_token": "<hex>", "apns_environment": "sandbox" \| "production", "send_test_push": false}`. Registers with MollySocket and answers with the state, `ping_received` (MollySocket's test push arrived) and, if requested, `test_push` (the APNs outcome). |
+| `GET /v1/registration` | `state` (`active`, `apns_unregistered`), `last_push_at`, `last_ping_at` |
+| `DELETE /v1/registration` | Forget the endpoint. On its next push MollySocket gets 404 and disables the connection. Unlink the push device afterwards. |
+| `GET /v1/info`, `GET /health` | Version, liveness |
+
+Errors come back as `{"error": "<code>"}`:
+
+| Status | Codes |
+|---|---|
+| 400 | `invalid_aci`, `primary_device_not_allowed`, `invalid_apns_token` |
+| 401 | `missing_credentials`, `invalid_registration_token` |
+| 403 | `account_not_allowed` (gateway or MollySocket) |
+| 404 | `not_registered` |
+| 409 | `mollysocket_connection_disabled`: MollySocket disabled these credentials earlier, because Signal refused them or the device was unlinked. Link a new push device. |
+| 502 | `mollysocket_unavailable`, `mollysocket_rejects_endpoint` (`endpoint_base` not in `MOLLY_ALLOWED_ENDPOINTS`), `mollysocket_error` |
+
+If MollySocket refuses, the gateway rolls back to the previous registration.
+
+The `PUT` is idempotent: the app should call it on every launch and whenever its APNs token
+changes. `apns_environment` must match how the app was signed: `sandbox` for development builds
+from Xcode, `production` for TestFlight, App Store and ad-hoc builds.
+
+### MollySocket behaviour to know
+
+- MollySocket treats an endpoint answering 403, 404 or 410 as gone and disables the connection
+  for good. The gateway therefore answers 404 only for unknown endpoints. A dead APNs token gets
+  202: the endpoint becomes `apns_unregistered`, MollySocket keeps the connection, and the app's
+  next `PUT` with a new token revives it.
+- Disabled connections come back only with new credentials (a newly linked push device). The
+  alternative is `mollysocket connection remove <aci>`.
+- New credentials while the old ones still work give `mollysocket_error`. Remove the old
+  connection in MollySocket first.
+
+## What the app needs to do
+
+This repository is the server half. Signal+ needs on its side:
+
+1. **Push capability.** Give the main app the `aps-environment` entitlement and register for
+   remote notifications. Signal-iOS already does both.
+2. **Create the push device.** Once, the app links an extra device ("Signal+ Push") to its own
+   account, the way Molly creates MollySocket's device. Not verified yet: the linking endpoints
+   and the pre-keys Signal's server requires (see Signal-Server's `DeviceController` and the
+   linking code in SignalServiceKit). The app keeps the device ID and its random password in the
+   keychain and never uses that device to send.
+3. **Register.** `PUT /v1/registration` on every launch, when the token changes, and from a
+   settings screen with `send_test_push`.
+4. **Turn off.** `DELETE /v1/registration`, then unlink the push device
+   (`DELETE /v1/devices/<id>`).
+
+The NSE needs no changes: it already fetches on every `mutable-content` push.
+
+## Running without Docker
+
+```sh
+cp signalplus-push.example.toml signalplus-push.toml   # fill in
+cargo run --release                                     # = serve
+```
+
+Run MollySocket next to it with `allowed_endpoints = ["http://127.0.0.1:8031"]`. Pass the config
+with `-c` or `SIGNALPLUS_PUSH_CONFIG`, and set log levels with `RUST_LOG`
+(`signalplus_push=debug` logs every push).
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets
+```
+
+MollySocket is AGPL-3.0. It runs unmodified in its own container, and this gateway only talks to
+it over HTTP.
