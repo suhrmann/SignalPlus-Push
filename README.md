@@ -138,7 +138,8 @@ Errors come back as `{"error": "<code>"}`:
 If MollySocket refuses, the gateway rolls back to the previous registration.
 
 The `PUT` is idempotent: the app should call it on every launch and whenever its APNs token
-changes. `apns_environment` must match how the app was signed: `sandbox` for development builds
+changes. `apns_environment` must match how the app was signed: `sandbox` (or `development`, as in the
+`aps-environment` entitlement) for development builds
 from Xcode, `production` for TestFlight, App Store and ad-hoc builds.
 
 ### MollySocket behaviour to know

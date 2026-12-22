@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApnsEnvironment {
-    /// Development-signed builds (Xcode, debug).
+    /// Development-signed builds (Xcode, debug). Also accepts `development`, the value of Apple's
+    /// `aps-environment` entitlement.
+    #[serde(alias = "development")]
     Sandbox,
     /// TestFlight / App Store / ad-hoc builds.
     Production,
@@ -352,6 +354,15 @@ pub(crate) fn sample(aci: &str) -> Endpoint {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn apns_environment_accepts_apples_development_name() {
+        let parse = |v: &str| serde_json::from_value::<ApnsEnvironment>(serde_json::json!(v)).ok();
+        assert_eq!(parse("sandbox"), Some(ApnsEnvironment::Sandbox));
+        assert_eq!(parse("development"), Some(ApnsEnvironment::Sandbox));
+        assert_eq!(parse("production"), Some(ApnsEnvironment::Production));
+        assert_eq!(parse("staging"), None);
+    }
+
     use super::*;
 
     #[test]
