@@ -19,16 +19,31 @@ into an APNs push.
 
 ## How it works
 
-```
- sender ──► Signal ──► queue of device 1 (iPhone) ────────────────────► app / NSE fetch & decrypt
-                  └──► queue of device N (push device) ──► MollySocket
-                                                             │ POST /up/<id> {"urgent":true}
-                                                             ▼
-                                   APNs ◄── Signal+ gateway: content-free push (mutable-content)
-                                     │
-                                     ▼
-                      iPhone: Notification Service Extension wakes,
-                      fetches its own queue from Signal, shows the notification
+```mermaid
+flowchart LR
+    contact(["Contact sends a message"]) -- "one encrypted copy per device" --> q1 & qn
+
+    subgraph signal[Signal server]
+        q1@{ shape: h-cyl, label: "Message queue #1: your iPhone" }
+        qn@{ shape: h-cyl, label: "Message queue #2: Signal+ Push device" }
+    end
+
+    subgraph host[Your push server]
+        molly[MollySocket]
+        gateway[Signal+ Push]
+    end
+
+    subgraph iphone[Your iPhone]
+        wake["Signal+ wakes up in the background"]
+        notification(["Notification with the message"])
+    end
+
+    qn -- "new message waiting" --> molly
+    molly -- "new message!" --> gateway
+    gateway -- "wake up Signal+<br>(no message content)" --> apns[["Apple Push Notification service (APNs)"]]
+    apns -- "push" --> wake
+    wake -- "fetches and decrypts" --> q1
+    wake --> notification
 ```
 
 1. **A push device.** The app links an extra device to its own account. Senders encrypt every
