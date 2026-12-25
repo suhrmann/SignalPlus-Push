@@ -7,18 +7,25 @@
 //! Requests authenticate with the push device's credentials as HTTP Basic auth
 //! (`<aci>.<deviceId>:<password>`, the form Signal's server uses). `PUT` also needs the shared
 //! `X-Registration-Token`, because MollySocket accepts any credentials without checking them.
+//!
+//! `POST /v1/call` lets the app's notification extension ask for one VoIP push when it has
+//! decrypted an incoming call: iOS only lets a VoIP push wake the app if it ends in a call screen,
+//! and only the extension can tell calls from texts.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::apns::{PushOutcome, Pusher};
 use crate::config::Config;
@@ -33,6 +40,34 @@ pub struct AppState {
     pub db: Db,
     pub pusher: Arc<dyn Pusher>,
     pub registrar: Arc<dyn Registrar>,
+    pub call_limiter: Arc<CallLimiter>,
+}
+
+/// At most `CALLS_PER_WINDOW` call wake-ups per endpoint within `CALL_WINDOW`. Every VoIP push must
+/// end in a call screen: a misbehaving client must not get the app throttled by iOS.
+const CALLS_PER_WINDOW: usize = 10;
+const CALL_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub struct CallLimiter(Mutex<HashMap<String, VecDeque<Instant>>>);
+
+impl CallLimiter {
+    fn allow(&self, endpoint_id: &str) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, calls| {
+            while calls.front().is_some_and(|t| now - *t >= CALL_WINDOW) {
+                calls.pop_front();
+            }
+            !calls.is_empty()
+        });
+        let calls = map.entry(endpoint_id.to_owned()).or_default();
+        if calls.len() >= CALLS_PER_WINDOW {
+            return false;
+        }
+        calls.push_back(now);
+        true
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -45,6 +80,7 @@ pub fn router(state: AppState) -> Router {
                 .put(put_registration)
                 .delete(delete_registration),
         )
+        .route("/v1/call", post(post_call))
         .with_state(state)
 }
 
@@ -67,6 +103,25 @@ impl From<anyhow::Error> for ApiError {
 }
 
 type ApiResult<T> = Result<T, ApiError>;
+
+/// `Json`, but an unreadable body answers in the API's error format (`invalid_request`) instead of
+/// axum's plain-text rejection.
+struct ApiJson<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => {
+                // The text can quote values from the body: debug only.
+                debug!("unreadable request body: {}", rejection.body_text());
+                Err(ApiError(rejection.status(), "invalid_request"))
+            }
+        }
+    }
+}
 
 // MARK: - Credentials
 
@@ -170,8 +225,14 @@ fn view(e: &Endpoint) -> RegistrationView {
     }
 }
 
+/// `features` lets the app find out what this gateway supports before it sends new fields:
+/// `RegistrationRequest` rejects unknown fields.
 async fn info() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "service": "signalplus-push", "version": env!("CARGO_PKG_VERSION") }))
+    Json(serde_json::json!({
+        "service": "signalplus-push",
+        "version": env!("CARGO_PKG_VERSION"),
+        "features": ["call_wake"],
+    }))
 }
 
 #[derive(Deserialize)]
@@ -179,6 +240,9 @@ async fn info() -> Json<serde_json::Value> {
 struct RegistrationRequest {
     /// Hex-encoded APNs device token.
     apns_token: String,
+    /// Hex-encoded PushKit (VoIP) token for `POST /v1/call`. Leaving it out clears a stored one.
+    #[serde(default)]
+    apns_voip_token: Option<String>,
     apns_environment: ApnsEnvironment,
     /// Also send a real wake-up push through APNs and report how it went.
     #[serde(default)]
@@ -225,7 +289,7 @@ fn mollysocket_error(status: &RegistrationStatus, config: &Config) -> ApiError {
 async fn put_registration(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<RegistrationRequest>,
+    ApiJson(body): ApiJson<RegistrationRequest>,
 ) -> ApiResult<Json<RegistrationView>> {
     check_registration_token(&state.config, &headers)?;
     let creds = credentials(&headers)?;
@@ -244,6 +308,13 @@ async fn put_registration(
     if !valid_apns_token(&apns_token) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_apns_token"));
     }
+    let apns_voip_token = body.apns_voip_token.map(|t| t.to_ascii_lowercase());
+    if apns_voip_token
+        .as_deref()
+        .is_some_and(|t| !valid_apns_token(t))
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_apns_voip_token"));
+    }
 
     let existing = state.db.by_aci(&creds.aci)?;
     let started = now();
@@ -255,6 +326,7 @@ async fn put_registration(
         device_id: creds.device_id,
         password_hash: hash_password(&creds.password),
         apns_token,
+        apns_voip_token,
         apns_environment: body.apns_environment,
         state: EndpointState::Active,
         created_at: existing.as_ref().map_or(started, |e| e.created_at),
@@ -348,6 +420,60 @@ async fn delete_registration(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallRequest {
+    payload: CallPayload,
+}
+
+/// What Signal's notification extension passes to `reportNewIncomingVoIPPushPayload`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallPayload {
+    /// Random id under which the extension stored the call offer for the app. No content.
+    #[serde(rename = "CallMessageRelayPayload")]
+    relay: String,
+}
+
+/// Wakes the app with one VoIP push so it shows the incoming call the extension just decrypted.
+async fn post_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<CallRequest>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let endpoint = authenticated(&state, &headers)?;
+    let relay = uuid::Uuid::parse_str(&body.payload.relay)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_payload"))?;
+    let Some(voip_token) = endpoint.apns_voip_token.clone() else {
+        return Err(ApiError(StatusCode::CONFLICT, "no_voip_token"));
+    };
+    if !state.call_limiter.allow(&endpoint.id) {
+        warn!(id = endpoint.log_id(), "call wake-up rate limited");
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+    }
+    match state.pusher.call(&endpoint, &voip_token, relay).await {
+        PushOutcome::Delivered => {
+            info!(id = endpoint.log_id(), "call wake-up sent");
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "status": "sent" })),
+            ))
+        }
+        PushOutcome::Unregistered(reason) => {
+            warn!(
+                id = endpoint.log_id(),
+                reason, "VoIP token no longer valid; cleared it"
+            );
+            state.db.clear_voip_token(&endpoint.id)?;
+            Err(ApiError(StatusCode::GONE, "voip_token_unregistered"))
+        }
+        PushOutcome::Failed(reason) => {
+            warn!(id = endpoint.log_id(), reason, "call wake-up failed");
+            Err(ApiError(StatusCode::BAD_GATEWAY, "apns_error"))
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -386,16 +512,36 @@ pub(crate) mod tests {
         }
     }
 
-    pub struct FakePusher(pub Mutex<Vec<PushOutcome>>);
+    /// Pops outcomes from `.0` (default: delivered) and records call wake-ups in `.1`.
+    pub struct FakePusher(
+        pub Mutex<Vec<PushOutcome>>,
+        pub Mutex<Vec<(String, uuid::Uuid)>>,
+    );
 
-    impl Pusher for FakePusher {
-        fn push<'a>(&'a self, _: &'a Endpoint) -> BoxFuture<'a, PushOutcome> {
-            let outcome = self
-                .0
+    impl FakePusher {
+        fn next(&self) -> PushOutcome {
+            self.0
                 .lock()
                 .unwrap()
                 .pop()
-                .unwrap_or(PushOutcome::Delivered);
+                .unwrap_or(PushOutcome::Delivered)
+        }
+    }
+
+    impl Pusher for FakePusher {
+        fn push<'a>(&'a self, _: &'a Endpoint) -> BoxFuture<'a, PushOutcome> {
+            let outcome = self.next();
+            Box::pin(async move { outcome })
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'a Endpoint,
+            voip_token: &'a str,
+            relay: uuid::Uuid,
+        ) -> BoxFuture<'a, PushOutcome> {
+            self.1.lock().unwrap().push((voip_token.to_owned(), relay));
+            let outcome = self.next();
             Box::pin(async move { outcome })
         }
     }
@@ -407,12 +553,13 @@ pub(crate) mod tests {
             calls: Mutex::default(),
             db: db.clone(),
         });
-        let pusher = Arc::new(FakePusher(Mutex::default()));
+        let pusher = Arc::new(FakePusher(Mutex::default(), Mutex::default()));
         let state = AppState {
             config: Arc::new(Config::parse(crate::config::TEST_CONFIG).unwrap()),
             db,
             pusher: pusher.clone(),
             registrar: molly.clone(),
+            call_limiter: Arc::default(),
         };
         (state, molly, pusher)
     }
@@ -522,6 +669,222 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(state.db.by_aci(ACI).unwrap().is_none());
+    }
+
+    fn call_request(device_id: u32, password: &str, body: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/call")
+            .header("authorization", basic_auth(ACI, device_id, password))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn call_body(relay: &str) -> serde_json::Value {
+        serde_json::json!({ "payload": { "CallMessageRelayPayload": relay } })
+    }
+
+    fn put_body_with_voip() -> serde_json::Value {
+        serde_json::json!({
+            "apns_token": "AB".repeat(32),
+            "apns_environment": "development",
+            "apns_voip_token": "CD".repeat(32),
+        })
+    }
+
+    #[tokio::test]
+    async fn info_lists_call_wake() {
+        let (state, _, _) = state();
+        let request = Request::builder()
+            .uri("/v1/info")
+            .body(Body::empty())
+            .unwrap();
+        let body = json(router(state).oneshot(request).await.unwrap()).await;
+        assert_eq!(body["features"], serde_json::json!(["call_wake"]));
+    }
+
+    #[tokio::test]
+    async fn registration_stores_and_clears_voip_token() {
+        let (state, _, _) = state();
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(request("PUT", 3, "pw", Some(put_body_with_voip())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = state.db.by_aci(ACI).unwrap().unwrap();
+        assert_eq!(stored.apns_voip_token, Some("cd".repeat(32)));
+        assert_eq!(stored.apns_environment, ApnsEnvironment::Sandbox);
+
+        // Registering without it clears it.
+        app.clone()
+            .oneshot(request("PUT", 3, "pw", Some(put_body())))
+            .await
+            .unwrap();
+        assert_eq!(state.db.by_aci(ACI).unwrap().unwrap().apns_voip_token, None);
+
+        let bad = serde_json::json!({
+            "apns_token": "AB".repeat(32), "apns_environment": "sandbox", "apns_voip_token": "xyz"
+        });
+        let response = app
+            .clone()
+            .oneshot(request("PUT", 3, "pw", Some(bad)))
+            .await
+            .unwrap();
+        assert_eq!(json(response).await["error"], "invalid_apns_voip_token");
+    }
+
+    #[tokio::test]
+    async fn unreadable_bodies_answer_in_api_error_format() {
+        let (state, _, _) = state();
+        let body =
+            serde_json::json!({ "apns_token": "AB".repeat(32), "apns_environment": "staging" });
+        let response = router(state)
+            .oneshot(request("PUT", 3, "pw", Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json(response).await["error"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn call_sends_voip_push() {
+        let (state, _, pusher) = state();
+        let app = router(state.clone());
+        app.clone()
+            .oneshot(request("PUT", 3, "pw", Some(put_body_with_voip())))
+            .await
+            .unwrap();
+        let relay = uuid::Uuid::new_v4();
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "pw", call_body(&relay.to_string())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(json(response).await["status"], "sent");
+        assert_eq!(pusher.1.lock().unwrap()[0], ("cd".repeat(32), relay));
+    }
+
+    #[tokio::test]
+    async fn call_rejects_wrong_credentials_missing_token_and_bad_payloads() {
+        let (state, _, pusher) = state();
+        let app = router(state.clone());
+        let relay = uuid::Uuid::new_v4().to_string();
+
+        // Not registered / wrong password.
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "pw", call_body(&relay)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        app.clone()
+            .oneshot(request("PUT", 3, "pw", Some(put_body())))
+            .await
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "wrong", call_body(&relay)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // Registered without a VoIP token.
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "pw", call_body(&relay)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(json(response).await["error"], "no_voip_token");
+
+        // Payload validation.
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "pw", call_body("not-a-uuid")))
+            .await
+            .unwrap();
+        assert_eq!(json(response).await["error"], "invalid_payload");
+        let extra =
+            serde_json::json!({ "payload": { "CallMessageRelayPayload": relay, "name": "Anna" } });
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "pw", extra))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json(response).await["error"], "invalid_request");
+
+        assert!(pusher.1.lock().unwrap().is_empty(), "no VoIP push sent");
+    }
+
+    #[tokio::test]
+    async fn call_clears_token_apns_rejects() {
+        let (state, _, pusher) = state();
+        let app = router(state.clone());
+        app.clone()
+            .oneshot(request("PUT", 3, "pw", Some(put_body_with_voip())))
+            .await
+            .unwrap();
+        pusher
+            .0
+            .lock()
+            .unwrap()
+            .push(PushOutcome::Unregistered("410 Unregistered".into()));
+        let relay = uuid::Uuid::new_v4().to_string();
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "pw", call_body(&relay)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert_eq!(state.db.by_aci(ACI).unwrap().unwrap().apns_voip_token, None);
+
+        app.clone()
+            .oneshot(request("PUT", 3, "pw", Some(put_body_with_voip())))
+            .await
+            .unwrap();
+        pusher
+            .0
+            .lock()
+            .unwrap()
+            .push(PushOutcome::Failed("500 InternalServerError".into()));
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "pw", call_body(&relay)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(json(response).await["error"], "apns_error");
+    }
+
+    #[tokio::test]
+    async fn call_is_rate_limited() {
+        let (state, _, pusher) = state();
+        let app = router(state.clone());
+        app.clone()
+            .oneshot(request("PUT", 3, "pw", Some(put_body_with_voip())))
+            .await
+            .unwrap();
+        let relay = uuid::Uuid::new_v4().to_string();
+        for _ in 0..CALLS_PER_WINDOW {
+            let response = app
+                .clone()
+                .oneshot(call_request(3, "pw", call_body(&relay)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+        let response = app
+            .clone()
+            .oneshot(call_request(3, "pw", call_body(&relay)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(pusher.1.lock().unwrap().len(), CALLS_PER_WINDOW);
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@ services:
   signalplus-push:
     # Released image (amd64, arm64). Pinned to a minor version: `docker compose pull` brings patch
     # releases; raise the tag by hand for a new minor or major version.
-    image: ghcr.io/suhrmann/signalplus-push:0.2
+    image: ghcr.io/suhrmann/signalplus-push:0.3
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/usr/local/bin/signalplus-push", "health"]

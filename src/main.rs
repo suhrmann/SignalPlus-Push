@@ -95,6 +95,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         db: Db::open(&config.db)?,
         pusher: Arc::new(ApnsClient::new(&config.apns)?),
         registrar: Arc::new(MollySocketClient::new(&config.mollysocket.url)?),
+        call_limiter: Arc::default(),
         config: Arc::new(config),
     };
     let config = state.config.clone();
@@ -121,11 +122,16 @@ fn list(config: &Config) -> anyhow::Result<()> {
     let time = |t: Option<i64>| t.map_or("never".to_owned(), |t| t.to_string());
     for e in Db::open(&config.db)?.list()? {
         println!(
-            "{}  device {}  {:?}  {:?}  last push {}  last ping {}",
+            "{}  device {}  {:?}  {:?}  voip {}  last push {}  last ping {}",
             e.aci,
             e.device_id,
             e.state,
             e.apns_environment,
+            if e.apns_voip_token.is_some() {
+                "yes"
+            } else {
+                "no"
+            },
             time(e.last_push_at),
             time(e.last_ping_at)
         );

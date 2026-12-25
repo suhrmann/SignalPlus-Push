@@ -73,6 +73,9 @@ pub struct Endpoint {
     /// The password itself is only passed through to MollySocket.
     pub password_hash: String,
     pub apns_token: String,
+    /// PushKit (VoIP) token, used only to wake the app for an incoming call (`POST /v1/call`).
+    /// Same APNs environment as `apns_token`.
+    pub apns_voip_token: Option<String>,
     pub apns_environment: ApnsEnvironment,
     pub state: EndpointState,
     pub created_at: i64,
@@ -89,6 +92,10 @@ impl std::fmt::Debug for Endpoint {
             .field("aci", &self.aci)
             .field("device_id", &self.device_id)
             .field("apns_token", &short(&self.apns_token))
+            .field(
+                "apns_voip_token",
+                &self.apns_voip_token.as_deref().map(short),
+            )
             .field("apns_environment", &self.apns_environment)
             .field("state", &self.state)
             .finish()
@@ -129,7 +136,7 @@ pub struct Db {
     conn: Arc<Mutex<Connection>>,
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 impl Db {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -172,6 +179,12 @@ impl Db {
                 PRAGMA user_version = 2;",
             )?;
         }
+        if version < 3 {
+            conn.execute_batch(
+                "ALTER TABLE endpoints ADD COLUMN apns_voip_token TEXT;
+                PRAGMA user_version = 3;",
+            )?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -188,8 +201,8 @@ impl Db {
             c.execute(
                 "INSERT INTO endpoints
                     (id, aci, device_id, password_hash, apns_token, apns_environment, state,
-                     created_at, updated_at, last_push_at, last_ping_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     created_at, updated_at, last_push_at, last_ping_at, apns_voip_token)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(aci) DO UPDATE SET
                     device_id = excluded.device_id,
                     password_hash = excluded.password_hash,
@@ -198,7 +211,8 @@ impl Db {
                     state = excluded.state,
                     updated_at = excluded.updated_at,
                     last_push_at = excluded.last_push_at,
-                    last_ping_at = excluded.last_ping_at",
+                    last_ping_at = excluded.last_ping_at,
+                    apns_voip_token = excluded.apns_voip_token",
                 params![
                     e.id,
                     e.aci,
@@ -211,6 +225,7 @@ impl Db {
                     e.updated_at,
                     e.last_push_at,
                     e.last_ping_at,
+                    e.apns_voip_token,
                 ],
             )
             .map(|_| ())
@@ -249,6 +264,17 @@ impl Db {
         })
     }
 
+    /// Forgets the VoIP token, e.g. after APNs reported it as invalid.
+    pub fn clear_voip_token(&self, id: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE endpoints SET apns_voip_token = NULL, updated_at = ?2 WHERE id = ?1",
+                params![id, now()],
+            )
+            .map(|_| ())
+        })
+    }
+
     pub fn record_push(&self, id: &str) -> anyhow::Result<()> {
         self.touch(id, "last_push_at")
     }
@@ -281,6 +307,7 @@ struct RawRow {
     device_id: u32,
     password_hash: String,
     apns_token: String,
+    apns_voip_token: Option<String>,
     apns_environment: String,
     state: String,
     created_at: i64,
@@ -296,6 +323,7 @@ fn raw_row(row: &Row<'_>) -> rusqlite::Result<RawRow> {
         device_id: row.get("device_id")?,
         password_hash: row.get("password_hash")?,
         apns_token: row.get("apns_token")?,
+        apns_voip_token: row.get("apns_voip_token")?,
         apns_environment: row.get("apns_environment")?,
         state: row.get("state")?,
         created_at: row.get("created_at")?,
@@ -315,6 +343,7 @@ impl RawRow {
             device_id: self.device_id,
             password_hash: self.password_hash,
             apns_token: self.apns_token,
+            apns_voip_token: self.apns_voip_token,
             created_at: self.created_at,
             updated_at: self.updated_at,
             last_push_at: self.last_push_at,
@@ -343,6 +372,7 @@ pub(crate) fn sample(aci: &str) -> Endpoint {
         device_id: 3,
         password_hash: hash_password("secret"),
         apns_token: "ab".repeat(32),
+        apns_voip_token: None,
         apns_environment: ApnsEnvironment::Sandbox,
         state: EndpointState::Active,
         created_at: now(),
@@ -354,6 +384,8 @@ pub(crate) fn sample(aci: &str) -> Endpoint {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn apns_environment_accepts_apples_development_name() {
         let parse = |v: &str| serde_json::from_value::<ApnsEnvironment>(serde_json::json!(v)).ok();
@@ -362,8 +394,6 @@ mod tests {
         assert_eq!(parse("production"), Some(ApnsEnvironment::Production));
         assert_eq!(parse("staging"), None);
     }
-
-    use super::*;
 
     #[test]
     fn upsert_lookup_update_remove() {
@@ -387,6 +417,46 @@ mod tests {
 
         assert!(db.remove_aci("aci-1").unwrap());
         assert!(db.by_id(&e.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn stores_and_clears_voip_token() {
+        let db = Db::in_memory();
+        let mut e = sample("aci-1");
+        e.apns_voip_token = Some("cd".repeat(32));
+        db.upsert(&e).unwrap();
+        assert_eq!(
+            db.by_id(&e.id).unwrap().unwrap().apns_voip_token,
+            Some("cd".repeat(32))
+        );
+        db.clear_voip_token(&e.id).unwrap();
+        assert_eq!(db.by_id(&e.id).unwrap().unwrap().apns_voip_token, None);
+    }
+
+    #[test]
+    fn migrates_schema_2_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            // A database as 0.2.x left it: schema 2, without the VoIP column.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE endpoints (
+                    id TEXT PRIMARY KEY NOT NULL, aci TEXT NOT NULL UNIQUE,
+                    device_id INTEGER NOT NULL, password_hash TEXT NOT NULL,
+                    apns_token TEXT NOT NULL, apns_environment TEXT NOT NULL,
+                    state TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                    last_push_at INTEGER, last_ping_at INTEGER);
+                INSERT INTO endpoints VALUES
+                    ('id1', 'aci-1', 3, 'hash', 'abab', 'sandbox', 'active', 1, 1, NULL, NULL);
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let stored = db.by_id("id1").unwrap().unwrap();
+        assert_eq!(stored.apns_token, "abab");
+        assert_eq!(stored.apns_voip_token, None);
     }
 
     #[test]

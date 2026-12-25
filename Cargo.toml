@@ -1,6 +1,6 @@
 [package]
 name = "signalplus-push"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "UnifiedPush → APNs gateway that lets MollySocket wake Signal+ on iOS"
 

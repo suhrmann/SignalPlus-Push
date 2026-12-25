@@ -21,9 +21,56 @@ pub enum PushOutcome {
     Failed(String),
 }
 
-/// Sends the wake-up push. A trait so the push handler can be tested without APNs.
+/// Sends pushes. A trait so the handlers can be tested without APNs.
 pub trait Pusher: Send + Sync + 'static {
+    /// The content-free wake-up for new messages, to `apns_token`.
     fn push<'a>(&'a self, endpoint: &'a Endpoint) -> BoxFuture<'a, PushOutcome>;
+    /// A VoIP push to `voip_token` that makes the app show an incoming call. `relay` is the
+    /// random id under which the notification extension stored the call offer.
+    fn call<'a>(
+        &'a self,
+        endpoint: &'a Endpoint,
+        voip_token: &'a str,
+        relay: uuid::Uuid,
+    ) -> BoxFuture<'a, PushOutcome>;
+}
+
+/// One APNs request: everything that differs between the message wake-up and the call wake-up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PushRequest {
+    pub push_type: &'static str,
+    pub topic: String,
+    /// Unix time after which APNs stops trying; 0 = deliver now or never.
+    pub expiration: i64,
+    pub collapse_id: Option<&'static str>,
+    pub payload: serde_json::Value,
+}
+
+impl PushRequest {
+    /// Undelivered wake-ups for the same device collapse into one: each of them makes the
+    /// extension fetch everything that is queued anyway.
+    pub fn new_messages(topic: &str, now: i64) -> Self {
+        Self {
+            push_type: "alert",
+            topic: topic.to_owned(),
+            expiration: now + 24 * 60 * 60,
+            collapse_id: Some("signal-new-messages"),
+            payload: wake_up_payload(),
+        }
+    }
+
+    /// The payload the app's PushKit handler expects, the same one Signal hands to
+    /// `CXProvider.reportNewIncomingVoIPPushPayload`. A call is only worth delivering right now,
+    /// and every call needs its own push, so no expiration and no collapsing.
+    pub fn incoming_call(topic: &str, relay: uuid::Uuid) -> Self {
+        Self {
+            push_type: "voip",
+            topic: format!("{topic}.voip"),
+            expiration: 0,
+            collapse_id: None,
+            payload: serde_json::json!({ "CallMessageRelayPayload": relay.hyphenated().to_string() }),
+        }
+    }
 }
 
 /// The payload Signal's own server sends: no content, just enough for iOS to start the
@@ -115,23 +162,25 @@ impl ApnsClient {
 
     async fn send_once(
         &self,
-        endpoint: &Endpoint,
+        environment: ApnsEnvironment,
+        device_token: &str,
+        request: &PushRequest,
         force_refresh: bool,
     ) -> anyhow::Result<(reqwest::StatusCode, Option<String>)> {
         let token = self.provider_token(force_refresh).await?;
-        let expiration = crate::db::now() + 24 * 60 * 60;
-        let response = self
+        let mut builder = self
             .http
-            .post(Self::url(endpoint.apns_environment, &endpoint.apns_token))
+            .post(Self::url(environment, device_token))
             .bearer_auth(token)
-            .header("apns-topic", &self.topic)
-            .header("apns-push-type", "alert")
+            .header("apns-topic", &request.topic)
+            .header("apns-push-type", request.push_type)
             .header("apns-priority", "10")
-            .header("apns-expiration", expiration.to_string())
-            // Undelivered wake-ups for the same device collapse into one: each of them makes the
-            // extension fetch everything that is queued anyway.
-            .header("apns-collapse-id", "signal-new-messages")
-            .json(&wake_up_payload())
+            .header("apns-expiration", request.expiration.to_string());
+        if let Some(collapse_id) = request.collapse_id {
+            builder = builder.header("apns-collapse-id", collapse_id);
+        }
+        let response = builder
+            .json(&request.payload)
             .send()
             .await
             .context("sending APNs request")?;
@@ -144,10 +193,25 @@ impl ApnsClient {
         Ok((status, reason))
     }
 
+    /// The wake-up for new messages.
     pub async fn send(&self, endpoint: &Endpoint) -> PushOutcome {
+        let request = PushRequest::new_messages(&self.topic, crate::db::now());
+        self.deliver(endpoint.apns_environment, &endpoint.apns_token, &request)
+            .await
+    }
+
+    async fn deliver(
+        &self,
+        environment: ApnsEnvironment,
+        device_token: &str,
+        request: &PushRequest,
+    ) -> PushOutcome {
         let mut force_refresh = false;
         for _ in 0..2 {
-            let (status, reason) = match self.send_once(endpoint, force_refresh).await {
+            let (status, reason) = match self
+                .send_once(environment, device_token, request, force_refresh)
+                .await
+            {
                 Ok(result) => result,
                 Err(e) => return PushOutcome::Failed(format!("{e:#}")),
             };
@@ -169,6 +233,19 @@ impl Pusher for ApnsClient {
     fn push<'a>(&'a self, endpoint: &'a Endpoint) -> BoxFuture<'a, PushOutcome> {
         Box::pin(self.send(endpoint))
     }
+
+    fn call<'a>(
+        &'a self,
+        endpoint: &'a Endpoint,
+        voip_token: &'a str,
+        relay: uuid::Uuid,
+    ) -> BoxFuture<'a, PushOutcome> {
+        Box::pin(async move {
+            let request = PushRequest::incoming_call(&self.topic, relay);
+            self.deliver(endpoint.apns_environment, voip_token, &request)
+                .await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +257,31 @@ mod tests {
         let payload = wake_up_payload();
         assert_eq!(payload["aps"]["mutable-content"], 1);
         assert_eq!(payload["aps"]["alert"]["loc-key"], "APN_Message");
+    }
+
+    #[test]
+    fn message_wake_up_request() {
+        let request = PushRequest::new_messages("org.example.app", 1000);
+        assert_eq!(request.push_type, "alert");
+        assert_eq!(request.topic, "org.example.app");
+        assert_eq!(request.expiration, 1000 + 24 * 60 * 60);
+        assert_eq!(request.collapse_id, Some("signal-new-messages"));
+        assert_eq!(request.payload, wake_up_payload());
+    }
+
+    #[test]
+    fn call_wake_up_request() {
+        let relay = uuid::Uuid::new_v4();
+        let request = PushRequest::incoming_call("org.example.app", relay);
+        assert_eq!(request.push_type, "voip");
+        assert_eq!(request.topic, "org.example.app.voip");
+        assert_eq!(request.expiration, 0, "deliver now or never");
+        assert_eq!(request.collapse_id, None, "every call gets its own push");
+        assert_eq!(
+            request.payload,
+            serde_json::json!({ "CallMessageRelayPayload": relay.hyphenated().to_string() }),
+            "top-level payload, no aps key"
+        );
     }
 
     #[test]

@@ -72,7 +72,7 @@ elsewhere; the gateway logs it.
 Requirements: a server with Docker Compose, a domain pointing to it, and ports 80 and 443 open.
 Caddy gets the TLS certificate from Let's Encrypt. The gateway image comes from GHCR (see
 [Releasing](#releasing)); to run your own build instead, tag it with the same name first:
-`docker build -t ghcr.io/suhrmann/signalplus-push:0.2 .` (in a clone of this repo).
+`docker build -t ghcr.io/suhrmann/signalplus-push:0.3 .` (in a clone of this repo).
 
 Setup on the server: [deploy/README.md](deploy/README.md). It downloads only the Compose file and
 config templates, without cloning the repo.
@@ -80,7 +80,7 @@ config templates, without cloning the repo.
 | Service | Image | Reachable from |
 |---|---|---|
 | `caddy` | `caddy:2` | internet, ports 80/443; forwards only `/v1/*` and `/health` |
-| `signalplus-push` | `ghcr.io/suhrmann/signalplus-push:0.2` (distroless, non-root) | Caddy (8030), MollySocket (8031) |
+| `signalplus-push` | `ghcr.io/suhrmann/signalplus-push:0.3` (distroless, non-root) | Caddy (8030), MollySocket (8031) |
 | `mollysocket` | `ghcr.io/mollyim/mollysocket:1`, unmodified | the gateway only |
 
 MollySocket and the gateway's push port are on internal networks. MollySocket is restricted to
@@ -134,21 +134,26 @@ Every call authenticates with the push device's credentials as HTTP Basic auth:
 
 | Method and path | Purpose |
 |---|---|
-| `PUT /v1/registration` | Create or update. Body: `{"apns_token": "<hex>", "apns_environment": "sandbox" \| "production", "send_test_push": false}`. Registers with MollySocket and answers with the state, `ping_received` (MollySocket's test push arrived) and, if requested, `test_push` (the APNs outcome). |
+| `PUT /v1/registration` | Create or update. Body: `{"apns_token": "<hex>", "apns_environment": "sandbox" \| "production", "send_test_push": false, "apns_voip_token": "<hex>"}`. `apns_voip_token` (PushKit) is optional; leaving it out clears a stored one. Registers with MollySocket and answers with the state, `ping_received` (MollySocket's test push arrived) and, if requested, `test_push` (the APNs outcome). |
 | `GET /v1/registration` | `state` (`active`, `apns_unregistered`), `last_push_at`, `last_ping_at` |
 | `DELETE /v1/registration` | Forget the endpoint. On its next push MollySocket gets 404 and disables the connection. Unlink the push device afterwards. |
-| `GET /v1/info`, `GET /health` | Version, liveness |
+| `POST /v1/call` | Wake the app for an incoming call, see below. Body: `{"payload": {"CallMessageRelayPayload": "<UUID>"}}`. Answers `202 {"status": "sent"}`. |
+| `GET /v1/info` | `{"service", "version", "features": ["call_wake"]}`. The app sends `apns_voip_token` and uses `/v1/call` only if `features` lists `call_wake`. |
+| `GET /health` | Liveness |
 
 Errors come back as `{"error": "<code>"}`:
 
 | Status | Codes |
 |---|---|
-| 400 | `invalid_aci`, `primary_device_not_allowed`, `invalid_apns_token` |
+| 400 | `invalid_aci`, `primary_device_not_allowed`, `invalid_apns_token`, `invalid_apns_voip_token`, `invalid_payload` |
 | 401 | `missing_credentials`, `invalid_registration_token` |
 | 403 | `account_not_allowed` (gateway or MollySocket) |
 | 404 | `not_registered` |
-| 409 | `mollysocket_connection_disabled`: MollySocket disabled these credentials earlier, because Signal refused them or the device was unlinked. Link a new push device. |
-| 502 | `mollysocket_unavailable`, `mollysocket_rejects_endpoint` (`endpoint_base` not in `MOLLY_ALLOWED_ENDPOINTS`), `mollysocket_error` |
+| 409 | `mollysocket_connection_disabled`: MollySocket disabled these credentials earlier, because Signal refused them or the device was unlinked. Link a new push device. `no_voip_token` (`/v1/call` without a stored VoIP token). |
+| 410 | `voip_token_unregistered`: APNs rejected the VoIP token; the gateway cleared it. |
+| 422 | `invalid_request`: the body is not the expected JSON (unknown field or value). |
+| 429 | `rate_limited`: more than 10 calls per minute. |
+| 502 | `mollysocket_unavailable`, `mollysocket_rejects_endpoint` (`endpoint_base` not in `MOLLY_ALLOWED_ENDPOINTS`), `mollysocket_error`, `apns_error` |
 
 If MollySocket refuses, the gateway rolls back to the previous registration.
 
@@ -156,6 +161,31 @@ The `PUT` is idempotent: the app should call it on every launch and whenever its
 changes. `apns_environment` must match how the app was signed: `sandbox` (or `development`, as in the
 `aps-environment` entitlement) for development builds
 from Xcode, `production` for TestFlight, App Store and ad-hoc builds.
+
+### Incoming calls (`POST /v1/call`)
+
+A call offer arrives like any message, so the normal wake-up starts the notification extension.
+Official Signal then hands the call to the app with `reportNewIncomingVoIPPushPayload`, which needs
+an entitlement Apple grants only on request. Without it, the extension asks the gateway instead:
+
+```mermaid
+flowchart LR
+    nse["Signal+ wakes up in the background:<br>it's a call"] -- "POST /v1/call" --> gateway[Signal+ Push]
+    gateway -- "VoIP push" --> apns[["Apple Push Notification service (APNs)"]]
+    apns -- "starts Signal+" --> ring(["Incoming call rings"])
+```
+
+The gateway can't send VoIP pushes on its own: iOS requires every VoIP push to end in a call screen,
+and only the extension can tell calls from texts.
+
+- The push goes to the stored `apns_voip_token` with `apns-push-type: voip`, topic
+  `<apns.topic>.voip`, priority 10, `apns-expiration: 0` (now or never) and no collapse id.
+- Its body is the payload as top-level JSON, without `aps`: `{"CallMessageRelayPayload": "<UUID>"}`.
+  The UUID is random and only points to the call offer the extension stored for the app.
+- The same `.p8` key and APNs environment as the message wake-ups. The key must be allowed to send
+  to the `.voip` topic.
+- At most 10 calls per minute per registration, so a misbehaving client cannot get the app
+  throttled by iOS.
 
 ### MollySocket behaviour to know
 
